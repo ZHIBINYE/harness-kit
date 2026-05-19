@@ -18,7 +18,7 @@ export interface ApiUser {
     id: number;
     name: string;
     email: string;
-    role?: 'HUMAN' | 'AGENT' | 'ADMIN';
+    role?: 'HUMAN' | 'AGENT' | 'ADMIN' | 'PROJECT_MANAGER';
     availableModels?: ModelInfo[];
 }
 

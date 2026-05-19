@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
-import type { AgentConfig, Board, Member } from '../types';
+import type { AgentConfig, Board, BoardRole, BoardVisibility, Member } from '../types';
 import { useService } from '../contexts/ServiceContext';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '../contexts/AuthContext';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -23,6 +24,13 @@ interface ManageMembersModalProps {
 export function ManageMembersModal({ board, members, onClose, onDataChange }: ManageMembersModalProps) {
     const service = useService();
     const { toast } = useToast();
+    const { user: authUser } = useAuth();
+    const isAdmin = authUser?.isAdmin === true;
+    const boardRole = board.currentUserBoardRole ?? null;
+    // canManageMembers: admin always yes; board OWNER yes (but not MEMBER/VIEWER)
+    const canManageMembers = isAdmin || boardRole === 'OWNER';
+    // canManageVisibility: admin only
+    const canManageVisibility = isAdmin;
 
     // Agents tab state
     const [agents, setAgents] = useState<AgentConfig[]>([]);
@@ -41,6 +49,17 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
     const [newEmail, setNewEmail] = useState('');
     const [newColor, setNewColor] = useState(MEMBER_COLORS[0]);
     const [creating, setCreating] = useState(false);
+
+    // Board-level settings
+    const [visibility, setVisibility] = useState<BoardVisibility>(board.visibility || 'PRIVATE');
+    // Per-member board roles (keyed by member id)
+    const [memberRoles, setMemberRoles] = useState<Record<string, BoardRole>>(() => {
+        const roles: Record<string, BoardRole> = {};
+        board.members.forEach(m => {
+            if (m.boardRole) roles[m.id] = m.boardRole;
+        });
+        return roles;
+    });
 
     const defaultTab = board.odinInitialized ? 'agents' : 'people';
 
@@ -337,6 +356,25 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
                     {/* ─── People Tab ─── */}
                     <TabsContent value="people">
                         <div className="max-h-[400px] overflow-y-auto space-y-4 py-2">
+
+                            {/* Visibility — admin only */}
+                            {canManageVisibility && (
+                                <div className="flex items-center gap-3 px-1">
+                                    <Label htmlFor="board-visibility" className="text-xs font-medium text-muted-foreground shrink-0">
+                                        Visibility
+                                    </Label>
+                                    <select
+                                        id="board-visibility"
+                                        className="flex-1 h-7 text-xs rounded-md border border-input bg-background px-2"
+                                        value={visibility}
+                                        onChange={e => setVisibility(e.target.value as BoardVisibility)}
+                                    >
+                                        <option value="PRIVATE">Private</option>
+                                        <option value="TEAM">Team</option>
+                                    </select>
+                                </div>
+                            )}
+
                             {/* Current human members */}
                             {humanMembers.length > 0 && (
                                 <div>
@@ -363,6 +401,27 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
                                                             </span>
                                                         )}
                                                     </div>
+                                                    {canManageMembers && (
+                                                        <>
+                                                            <Label htmlFor={`board-role-${member.id}`} className="sr-only">
+                                                                Board role
+                                                            </Label>
+                                                            <select
+                                                                id={`board-role-${member.id}`}
+                                                                aria-label="Board role"
+                                                                className="h-6 text-[11px] rounded border border-input bg-background px-1"
+                                                                value={memberRoles[member.id] || 'MEMBER'}
+                                                                onChange={e => {
+                                                                    const role = e.target.value as BoardRole;
+                                                                    setMemberRoles(prev => ({ ...prev, [member.id]: role }));
+                                                                }}
+                                                            >
+                                                                {isAdmin && <option value="OWNER">OWNER</option>}
+                                                                <option value="MEMBER">MEMBER</option>
+                                                                <option value="VIEWER">VIEWER</option>
+                                                            </select>
+                                                        </>
+                                                    )}
                                                     <Button
                                                         variant="ghost"
                                                         size="sm"
@@ -379,8 +438,8 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
                                 </div>
                             )}
 
-                            {/* Add existing users */}
-                            {availableToAdd.length > 0 && (
+                            {/* Add existing users — canManageMembers only */}
+                            {canManageMembers && availableToAdd.length > 0 && (
                                 <div>
                                     <div className="text-xs font-medium text-muted-foreground mb-2">Add existing users</div>
                                     <div className="space-y-1">
@@ -425,8 +484,8 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
                                 </div>
                             )}
 
-                            {/* Create new member inline */}
-                            <div>
+                            {/* Create new member inline — canManageMembers only */}
+                            {canManageMembers && <div>
                                 {!showCreateForm ? (
                                     <Button
                                         variant="outline"
@@ -500,7 +559,7 @@ export function ManageMembersModal({ board, members, onClose, onDataChange }: Ma
                                         </div>
                                     </form>
                                 )}
-                            </div>
+                            </div>}
                         </div>
                     </TabsContent>
                 </Tabs>

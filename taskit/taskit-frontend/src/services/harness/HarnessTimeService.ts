@@ -59,6 +59,8 @@ interface HarnessBoard {
     created_at?: string;
     updated_at?: string;
     member_count?: number;
+    visibility?: 'PRIVATE' | 'TEAM';
+    current_user_board_role?: 'OWNER' | 'MEMBER' | 'VIEWER' | null;
 }
 
 interface HarnessUser {
@@ -67,10 +69,11 @@ interface HarnessUser {
     email: string;
     created_at: string;
     color?: string;
-    role?: 'HUMAN' | 'AGENT' | 'ADMIN';
+    role?: 'HUMAN' | 'AGENT' | 'ADMIN' | 'PROJECT_MANAGER';
     available_models?: Array<{name: string; description: string; is_default: boolean; input_price_per_1m_tokens?: number | null; output_price_per_1m_tokens?: number | null; cache_read_price_per_1m_tokens?: number | null}>;
     cost_tier?: string;
     capabilities?: string[];
+    board_role?: 'OWNER' | 'MEMBER' | 'VIEWER';
 }
 
 interface HarnessTask {
@@ -408,6 +411,8 @@ export class HarnessTimeService implements IntegrationService {
                 lists: ['BACKLOG', 'TODO', 'IN_PROGRESS', 'REVIEW', 'TESTING', 'DONE', 'FAILED'],
                 totalActions: allTasks.reduce((sum, t) => sum + t.mutations.length, 0),
                 createdAt: b.created_at || new Date().toISOString(),
+                visibility: b.visibility,
+                currentUserBoardRole: b.current_user_board_role ?? null,
             });
         }
 
@@ -559,12 +564,13 @@ export class HarnessTimeService implements IntegrationService {
             avatarUrl: null,
             color: u.color || MEMBER_COLORS[index % MEMBER_COLORS.length],
             email: u.email,
-            role: u.role || 'HUMAN',
+            role: u.role || 'HUMAN' as Member['role'],
             taskCount: (u as HarnessUser & { task_count?: number }).task_count || 0,
             totalTimeSpentMs: 0,
             availableModels: u.available_models || [],
             cost_tier: u.cost_tier,
             capabilities: u.capabilities,
+            boardRole: u.board_role,
         }));
         this.cachedMembers = new Map(members.map(m => [m.id, m]));
         return { ...raw, results: members };
@@ -612,6 +618,8 @@ export class HarnessTimeService implements IntegrationService {
                 lists: ['BACKLOG', 'TODO', 'IN_PROGRESS', 'REVIEW', 'TESTING', 'DONE', 'FAILED'],
                 totalActions: 0,
                 createdAt: b.created_at || new Date().toISOString(),
+                visibility: b.visibility,
+                currentUserBoardRole: b.current_user_board_role ?? null,
             };
         });
         return { ...raw, results: boards };
@@ -1192,6 +1200,28 @@ export class HarnessTimeService implements IntegrationService {
         await this.post(`/api/boards/${Number(boardId)}/members/remove/`, {
             user_ids: userIds.map(Number),
         });
+    }
+
+    async addBoardMember(boardId: string, userId: string, role: 'OWNER' | 'MEMBER' | 'VIEWER'): Promise<void> {
+        await this.post(`/api/boards/${Number(boardId)}/members/`, {
+            user_id: Number(userId),
+            board_role: role,
+        });
+    }
+
+    async removeBoardMember(boardId: string, userId: string): Promise<void> {
+        const auth = await this.authHeaders();
+        const res = await fetch(`${this.baseUrl}/api/boards/${Number(boardId)}/members/${Number(userId)}/`, {
+            method: 'DELETE',
+            headers: { ...auth },
+        });
+        if (!res.ok && res.status !== 204) {
+            throw new Error(`Failed to remove member: ${res.status}`);
+        }
+    }
+
+    async updateBoardMemberRole(boardId: string, userId: string, role: 'OWNER' | 'MEMBER' | 'VIEWER'): Promise<void> {
+        await this.post(`/api/boards/${Number(boardId)}/members/${Number(userId)}/`, { board_role: role }, 'PATCH');
     }
 
     async fetchSpecDiagnostic(specId: string): Promise<unknown> {

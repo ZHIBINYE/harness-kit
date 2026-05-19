@@ -6,6 +6,7 @@ class UserRole(models.TextChoices):
     HUMAN = "HUMAN"
     AGENT = "AGENT"
     ADMIN = "ADMIN"
+    PROJECT_MANAGER = "PROJECT_MANAGER"
 
 
 class User(models.Model):
@@ -66,12 +67,22 @@ class User(models.Model):
         super().save(*args, **kwargs)
 
 
+class BoardVisibility(models.TextChoices):
+    PRIVATE = "PRIVATE"
+    TEAM = "TEAM"
+
+
 class Board(models.Model):
     name = models.CharField(max_length=255)
     description = models.TextField(default="", blank=True)
     is_trial = models.BooleanField(default=False)
     working_dir = models.CharField(max_length=1024, null=True, blank=True, unique=True)
     odin_initialized = models.BooleanField(default=False)
+    visibility = models.CharField(
+        max_length=20,
+        choices=BoardVisibility.choices,
+        default=BoardVisibility.PRIVATE,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -165,10 +176,21 @@ class Task(models.Model):
         return self.title
 
 
+class BoardRole(models.TextChoices):
+    OWNER = "OWNER"
+    MEMBER = "MEMBER"
+    VIEWER = "VIEWER"
+
+
 class BoardMembership(models.Model):
     board = models.ForeignKey(Board, on_delete=models.CASCADE, related_name="memberships")
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="board_memberships")
     disabled_models = models.JSONField(default=list, blank=True)
+    board_role = models.CharField(
+        max_length=20,
+        choices=BoardRole.choices,
+        default=BoardRole.MEMBER,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

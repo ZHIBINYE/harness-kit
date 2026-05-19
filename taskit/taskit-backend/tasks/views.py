@@ -17,6 +17,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 
+from .authentication import TaskitJWTAuthentication
 from .kanban_ordering import move_task
 from .models import (
     Board, BoardMembership, CommentAttachment, CommentType, Label,
@@ -24,8 +25,18 @@ from .models import (
     TaskHistory, TaskStatus, User,
 )
 from .utils.logger import logger
-from .permissions import IsAdmin
+from .permissions import (
+    IsAdmin,
+    IsBoardMember,
+    IsBoardOwner,
+    IsBoardViewer,
+    IsAdminOrSelf,
+    filter_visible_boards,
+    user_can_write_board,
+    _get_taskit_user,
+)
 from .serializers import (
+    BoardMembershipSerializer,
     AddLabelsSerializer,
     AssignTaskSerializer,
     BoardDetailSerializer,
@@ -458,6 +469,7 @@ def _build_order_by(tokens, allowed_map):
 
 
 class UserViewSet(viewsets.ModelViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     serializer_class = UserSerializer
     pagination_class = StandardPagination
 
@@ -502,6 +514,10 @@ class UserViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("create", "destroy"):
             return [IsAdmin()]
+        if self.action in ("update", "partial_update"):
+            # IsAdminOrSelf: admin can change anything; non-admin can edit own
+            # profile but cannot touch protected fields (role, is_admin).
+            return [IsAdminOrSelf()]
         return []
 
     def update(self, request, *args, **kwargs):
@@ -510,6 +526,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
 
 class BoardViewSet(viewsets.ModelViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     serializer_class = BoardSerializer
     pagination_class = StandardPagination
 
@@ -520,10 +537,35 @@ class BoardViewSet(viewsets.ModelViewSet):
         "/System", "/Library", "/Applications",
     })
 
+    def get_permissions(self):
+        """
+        Permission matrix:
+          list    → IsBoardViewer (queryset filtered by filter_visible_boards)
+          create  → IsAdmin
+          retrieve → IsBoardViewer (object-level check)
+          update  → IsBoardOwner (object-level); visibility field → IsAdmin (checked inline)
+          destroy → IsAdmin
+          member actions → IsAdmin or IsBoardOwner (checked inline)
+        """
+        if self.action == "create":
+            return [IsAdmin()]
+        if self.action == "destroy":
+            return [IsAdmin()]
+        if self.action in ("update", "partial_update"):
+            return [IsBoardOwner()]
+        if self.action == "retrieve":
+            return [IsBoardViewer()]
+        # list and custom read actions: pass-through — queryset handles visibility
+        return []
+
     def get_queryset(self):
         qs = Board.objects.prefetch_related("memberships").annotate(
             member_count=Count("memberships", distinct=True)
         )
+
+        # Filter to boards the requesting user is allowed to see.
+        qs = filter_visible_boards(self.request.user, qs)
+
         query_params = self.request.query_params
 
         search = query_params.get("search")
@@ -554,13 +596,15 @@ class BoardViewSet(viewsets.ModelViewSet):
         return BoardSerializer
 
     def retrieve(self, request, *args, **kwargs):
-        board = get_object_or_404(
-            Board.objects.prefetch_related(
-                "tasks__assignee", "tasks__labels", "memberships"
-            ),
-            pk=self.kwargs["pk"],
-        )
-        return Response(BoardDetailSerializer(board).data)
+        # get_queryset() already applies filter_visible_boards, so boards the
+        # user cannot see will 404 (private non-member) rather than 403.
+        # We then re-fetch with prefetch_related for the response payload.
+        board = get_object_or_404(self.get_queryset(), pk=self.kwargs["pk"])
+        self.check_object_permissions(request, board)
+        board = Board.objects.prefetch_related(
+            "tasks__assignee", "tasks__labels", "memberships"
+        ).get(pk=board.pk)
+        return Response(BoardDetailSerializer(board, context={"request": request}).data)
 
     def create(self, request, *args, **kwargs):
         ser = CreateBoardSerializer(data=request.data)
@@ -578,11 +622,24 @@ class BoardViewSet(viewsets.ModelViewSet):
         if working_dir and auto_init:
             self._init_odin_for_board(board, disabled_agents=disabled_agents)
 
-        return Response(BoardSerializer(board).data, status=status.HTTP_201_CREATED)
+        return Response(
+            BoardSerializer(board, context={"request": request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
     def update(self, request, *args, **kwargs):
         kwargs["partial"] = True
-        board = self.get_object()
+        board = self.get_object()  # enforces IsBoardOwner via check_object_permissions
+
+        # `visibility` is an admin-only field — OWNER cannot change it.
+        # Skip enforcement in dev mode (AUTH_ENABLED=False).
+        if settings.AUTH_ENABLED and "visibility" in request.data:
+            taskit_user = _get_taskit_user(request.user)
+            if taskit_user is None or not taskit_user.is_admin:
+                return Response(
+                    {"detail": "Only admins may change board visibility."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
         # Block working_dir changes after creation
         new_working_dir = request.data.get("working_dir")
@@ -593,7 +650,12 @@ class BoardViewSet(viewsets.ModelViewSet):
             })
 
         # Let DRF handle remaining fields
-        return super().update(request, *args, **kwargs)
+        resp = super().update(request, *args, **kwargs)
+        # Re-serialize with request context so current_user_board_role is included.
+        if resp.status_code == 200:
+            board.refresh_from_db()
+            resp.data = BoardSerializer(board, context={"request": request}).data
+        return resp
 
     def _validate_working_dir(self, path_str, exclude_board_id=None):
         """Validate a working directory path."""
@@ -796,13 +858,64 @@ class BoardViewSet(viewsets.ModelViewSet):
         board.save(update_fields=["working_dir", "odin_initialized", "updated_at"])
         return Response(BoardSerializer(board).data)
 
-    @action(detail=True, methods=["get"], url_path="members", url_name="members-list")
+    @action(detail=True, methods=["get", "post"], url_path="members", url_name="members-list")
     def members(self, request, *args, **kwargs):
-        """List board members."""
+        """GET /boards/:id/members/ — list board members.
+        POST /boards/:id/members/ — add or update a member (upsert).
+
+        POST body: {"user_id": <int>, "board_role": "MEMBER"|"VIEWER"|"OWNER"}
+        POST permission: admin OR OWNER on this board.
+        Business rules for POST:
+          - Non-admin cannot grant OWNER role (403).
+          - Creates or updates the membership atomically.
+        """
         board = self.get_object()
+
+        if request.method == "POST":
+            return self._members_upsert(request, board)
+
+        # GET — list board members
         user_ids = board.memberships.values_list("user_id", flat=True)
         users = User.objects.filter(id__in=user_ids)
         return Response(UserSerializer(users, many=True).data)
+
+    def _members_upsert(self, request, board):
+        """Shared implementation for POST /boards/:id/members/."""
+        deny = self._check_board_admin_permission(request, board)
+        if deny is not None:
+            return deny
+
+        user_id = request.data.get("user_id")
+        board_role = request.data.get("board_role")
+
+        if not user_id:
+            return Response({"detail": "user_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if board_role not in ("OWNER", "MEMBER", "VIEWER"):
+            return Response(
+                {"detail": "board_role must be OWNER, MEMBER, or VIEWER."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target_user = get_object_or_404(User, pk=user_id)
+
+        # Non-admin cannot grant OWNER — only admins can.  Skip in dev mode.
+        if settings.AUTH_ENABLED and board_role == "OWNER":
+            taskit_user = _get_taskit_user(request.user)
+            if taskit_user is None or not taskit_user.is_admin:
+                return Response(
+                    {"detail": "Only admins may grant the OWNER role."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        membership, created = BoardMembership.objects.update_or_create(
+            board=board,
+            user=target_user,
+            defaults={"board_role": board_role},
+        )
+        return Response(
+            BoardMembershipSerializer(membership).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["post"], url_path="members/add", url_name="members-add")
     def members_add(self, request, *args, **kwargs):
@@ -1021,6 +1134,110 @@ class BoardViewSet(viewsets.ModelViewSet):
             "enabled": enabled,
         })
 
+    # ── Member-management endpoints ─────────────────────────────────────────
+
+    def _check_board_admin_permission(self, request, board):
+        """Return None if request.user is admin or OWNER of this board; else a 403 Response.
+
+        When AUTH_ENABLED=False (dev mode) all requests pass through.
+        """
+        if not settings.AUTH_ENABLED:
+            return None
+        from .permissions import user_can_admin_board
+        if not user_can_admin_board(request.user, board):
+            return Response(
+                {"detail": "You must be an admin or board OWNER to manage members."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    @action(
+        detail=True, methods=["delete"],
+        url_path=r"members/(?P<user_id>\d+)", url_name="members-delete",
+    )
+    def members_delete(self, request, *args, **kwargs):
+        """DELETE /boards/:id/members/:user_id/  — remove a member.
+
+        Permission: admin OR OWNER.
+        Business rule: cannot remove the last OWNER (409 Conflict).
+        """
+        board = self.get_object()
+        deny = self._check_board_admin_permission(request, board)
+        if deny is not None:
+            return deny
+
+        user_id = kwargs.get("user_id")
+        target_user = get_object_or_404(User, pk=user_id)
+        membership = get_object_or_404(BoardMembership, board=board, user=target_user)
+
+        # Last-OWNER guard: block removal if this is the only OWNER.
+        if membership.board_role == "OWNER":
+            owner_count = BoardMembership.objects.filter(
+                board=board, board_role="OWNER",
+            ).count()
+            if owner_count <= 1:
+                return Response(
+                    {"detail": "Cannot remove the only OWNER of this board."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        membership.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(
+        detail=True, methods=["patch"],
+        url_path=r"members/(?P<user_id>\d+)/role", url_name="members-change-role",
+    )
+    def members_change_role(self, request, *args, **kwargs):
+        """PATCH /boards/:id/members/:user_id/role  — change a member's board_role.
+
+        Body: {"board_role": "MEMBER"|"VIEWER"|"OWNER"}
+        Permission: admin OR OWNER.
+        Business rules:
+          - Non-admin cannot grant OWNER.
+          - Demoting the last OWNER returns 409.
+        """
+        board = self.get_object()
+        deny = self._check_board_admin_permission(request, board)
+        if deny is not None:
+            return deny
+
+        user_id = kwargs.get("user_id")
+        board_role = request.data.get("board_role")
+
+        if board_role not in ("OWNER", "MEMBER", "VIEWER"):
+            return Response(
+                {"detail": "board_role must be OWNER, MEMBER, or VIEWER."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target_user = get_object_or_404(User, pk=user_id)
+        membership = get_object_or_404(BoardMembership, board=board, user=target_user)
+
+        # Non-admin cannot grant OWNER.  Skip in dev mode.
+        if settings.AUTH_ENABLED and board_role == "OWNER":
+            taskit_user = _get_taskit_user(request.user)
+            if taskit_user is None or not taskit_user.is_admin:
+                return Response(
+                    {"detail": "Only admins may grant the OWNER role."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        # Last-OWNER guard: prevent demoting the last owner.
+        if membership.board_role == "OWNER" and board_role != "OWNER":
+            owner_count = BoardMembership.objects.filter(
+                board=board, board_role="OWNER",
+            ).count()
+            if owner_count <= 1:
+                return Response(
+                    {"detail": "Cannot remove the only OWNER of this board."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        membership.board_role = board_role
+        membership.save(update_fields=["board_role"])
+        return Response(BoardMembershipSerializer(membership).data)
+
     @action(detail=True, methods=["post"])
     def clear(self, request, *args, **kwargs):
         """Delete all tasks (and their history via cascade) and specs for this board."""
@@ -1034,6 +1251,7 @@ class BoardViewSet(viewsets.ModelViewSet):
 
 
 class LabelViewSet(viewsets.ModelViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     queryset = Label.objects.all().order_by("id")
     serializer_class = LabelSerializer
     pagination_class = StandardPagination
@@ -1121,8 +1339,30 @@ def _apply_stop_transition(task, target_status, updated_by, reason, stop_result)
 
 
 class TaskViewSet(viewsets.ModelViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     serializer_class = TaskSerializer
     pagination_class = StandardPagination
+
+    def get_permissions(self):
+        """
+        Permission matrix for tasks:
+          list    → IsBoardMember (pass-through; caller filters by board_id)
+          create  → IsBoardMember (board-level check done inline in create())
+          retrieve, update, partial_update → IsBoardMember (object-level)
+          destroy → IsBoardOwner (object-level)
+          @actions → IsBoardMember (object-level, same as update)
+        """
+        if self.action == "destroy":
+            return [IsBoardOwner()]
+        if self.action in (
+            "retrieve", "update", "partial_update",
+            "assign", "unassign", "labels", "history", "comments",
+            "add_comment", "upload_attachment", "stop_execution",
+            "execution_result", "reflect", "reflections",
+        ):
+            return [IsBoardMember()]
+        # create and list: authenticated only; board-level check for create is inline
+        return []
 
     def get_queryset(self):
         query_params = self.request.query_params
@@ -1187,6 +1427,16 @@ class TaskViewSet(viewsets.ModelViewSet):
         d = ser.validated_data
 
         board = get_object_or_404(Board, pk=d["board_id"])
+
+        # Board-level membership check for POST /tasks/ — there is no task
+        # object yet, so has_object_permission cannot run.  Check write access
+        # to the target board explicitly using the helper from permissions.py.
+        # Skip when AUTH_ENABLED=False (dev mode passthrough, matching IsBoardMember).
+        if settings.AUTH_ENABLED and not user_can_write_board(request.user, board):
+            return Response(
+                {"detail": "You do not have write access to this board."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         # Resolve created_by email from user ID if provided
         created_by = d.get("created_by", "")
@@ -1356,6 +1606,16 @@ class TaskViewSet(viewsets.ModelViewSet):
                 from .execution import get_strategy
                 strategy = get_strategy()
                 if strategy:
+                    # Idempotency guard: mark the history row as the trigger source
+                    # so auto_trigger_on_in_progress (signals.py) won't double-fire.
+                    # Fetch the most-recent status→IN_PROGRESS history row for this task.
+                    status_history = TaskHistory.objects.filter(
+                        task=task, field_name="status", new_value="IN_PROGRESS",
+                    ).order_by("-id").first()
+                    if status_history is not None:
+                        task.metadata = task.metadata or {}
+                        task.metadata["execution_triggered_for_history_id"] = status_history.id
+                        task.save(update_fields=["metadata"])
                     logger.info("Firing execution strategy for task %s", task.id)
                     strategy.trigger(task)
                 else:
@@ -1866,6 +2126,7 @@ class TaskViewSet(viewsets.ModelViewSet):
 
 
 class ReflectionReportViewSet(viewsets.GenericViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     queryset = ReflectionReport.objects.select_related("task").all()
 
     def list(self, request):
@@ -2009,6 +2270,15 @@ class ReflectionReportViewSet(viewsets.GenericViewSet):
                         from .execution import get_strategy
                         strategy = get_strategy()
                         if strategy:
+                            # Idempotency guard: mark the history row we just created so
+                            # auto_trigger_on_in_progress (signals.py) won't double-fire.
+                            status_history = TaskHistory.objects.filter(
+                                task=task, field_name="status", new_value="IN_PROGRESS",
+                            ).order_by("-id").first()
+                            if status_history is not None:
+                                task.metadata = task.metadata or {}
+                                task.metadata["execution_triggered_for_history_id"] = status_history.id
+                                task.save(update_fields=["metadata"])
                             logger.info("Firing execution strategy for task %s after %s retry", task.id, verdict)
                             strategy.trigger(task)
 
@@ -2039,8 +2309,18 @@ class ReflectionReportViewSet(viewsets.GenericViewSet):
 
 
 class SpecViewSet(viewsets.ModelViewSet):
+    authentication_classes = [TaskitJWTAuthentication]
     serializer_class = SpecSerializer
     pagination_class = StandardPagination
+
+    def get_permissions(self):
+        """Mirror task permissions: MEMBER+ for create/edit, OWNER+ for delete."""
+        if self.action == "destroy":
+            return [IsBoardOwner()]
+        if self.action in ("retrieve", "update", "partial_update"):
+            return [IsBoardMember()]
+        # list and create: pass-through (create checks board membership inline)
+        return []
 
     def get_queryset(self):
         query_params = self.request.query_params

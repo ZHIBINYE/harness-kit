@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Board, CommentAttachment, CommentType, Label, ReflectionReport, Spec, SpecComment, Task, TaskComment, TaskHistory, TaskPriority, TaskStatus, User
+from .models import Board, BoardMembership, CommentAttachment, CommentType, Label, ReflectionReport, Spec, SpecComment, Task, TaskComment, TaskHistory, TaskPriority, TaskStatus, User
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -159,16 +159,42 @@ class AddLabelsSerializer(serializers.Serializer):
     updated_by = serializers.EmailField()
 
 
+class BoardMembershipSerializer(serializers.ModelSerializer):
+    """Serializer for BoardMembership — used by member-management endpoints."""
+    user_id = serializers.IntegerField(source="user.id", read_only=True)
+    email = serializers.CharField(source="user.email", read_only=True)
+    name = serializers.CharField(source="user.name", read_only=True)
+
+    class Meta:
+        model = BoardMembership
+        fields = ["id", "user_id", "email", "name", "board_role"]
+        read_only_fields = ["id", "user_id", "email", "name"]
+
+
 class BoardSerializer(serializers.ModelSerializer):
     member_ids = serializers.SerializerMethodField()
+    visibility = serializers.CharField()
+    current_user_board_role = serializers.SerializerMethodField()
 
     class Meta:
         model = Board
-        fields = ["id", "name", "description", "is_trial", "working_dir", "odin_initialized", "created_at", "updated_at", "member_ids"]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        fields = [
+            "id", "name", "description", "is_trial", "working_dir",
+            "odin_initialized", "created_at", "updated_at",
+            "member_ids", "visibility", "current_user_board_role",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at", "current_user_board_role"]
 
     def get_member_ids(self, obj):
         return list(obj.memberships.values_list("user_id", flat=True))
+
+    def get_current_user_board_role(self, obj):
+        """Return the requesting user's board_role ('OWNER'/'MEMBER'/'VIEWER') or None."""
+        request = self.context.get("request")
+        if request is None:
+            return None
+        from .permissions import get_board_role
+        return get_board_role(request.user, obj)
 
 
 class CreateBoardSerializer(serializers.ModelSerializer):

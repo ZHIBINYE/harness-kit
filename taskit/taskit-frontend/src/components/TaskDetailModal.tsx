@@ -42,6 +42,8 @@ import { useToast } from '@/hooks/use-toast';
 import { parseCommentBody } from '../utils/commentParser';
 import { parseFailureDetails } from '../utils/failureParser';
 
+import type { BoardRole } from '../types';
+
 interface TaskDetailModalProps {
     task: Task;
     onClose: () => void;
@@ -56,6 +58,7 @@ interface TaskDetailModalProps {
     availableLabels?: Label[];
     detailLoading?: boolean;
     onRefresh?: (taskId: string) => void;
+    currentUserBoardRole?: BoardRole | null;
 }
 
 const PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
@@ -73,11 +76,13 @@ const PRIORITY_COLORS: Record<string, string> = {
 };
 
 export function TaskDetailModal({
-    task, onClose, allMembers, allTasks, memberMap, onUpdateAssignees, onUpdateTask, onSelectTask, availableStatuses, onDeleteTask, availableLabels, detailLoading, onRefresh
+    task, onClose, allMembers, allTasks, memberMap, onUpdateAssignees, onUpdateTask, onSelectTask, availableStatuses, onDeleteTask, availableLabels, detailLoading, onRefresh, currentUserBoardRole
 }: TaskDetailModalProps) {
     const service = useService();
     const { user: authUser } = useAuth();
     const { toast } = useToast();
+    // Status is editable for admin, OWNER, MEMBER — read-only for VIEWER or when role is unknown.
+    const canEditStatus = authUser?.isAdmin === true || currentUserBoardRole === 'OWNER' || currentUserBoardRole === 'MEMBER' || currentUserBoardRole === undefined;
     const [searchParams] = useSearchParams();
     const isExecuting = task.currentStatus === 'EXECUTING';
     const [isEditingAssignees, setIsEditingAssignees] = useState(false);
@@ -388,7 +393,7 @@ export function TaskDetailModal({
         setEditValue(value || '');
     };
 
-    const handleSaveField = () => {
+    const handleSaveField = (overrideValue?: string) => {
         if (!editingField) return;
         const updateKey = editingField === 'title' ? 'title' :
             editingField === 'description' ? 'description' :
@@ -396,8 +401,16 @@ export function TaskDetailModal({
                     editingField === 'priority' ? 'priority' :
                         editingField === 'devEta' ? 'devEta' : null;
         if (updateKey) {
-            const finalValue = updateKey === 'devEta' ? parseFloat(editValue) : editValue;
+            const valueToSave = overrideValue !== undefined ? overrideValue : editValue;
+            const finalValue = updateKey === 'devEta' ? parseFloat(valueToSave) : valueToSave;
             onUpdateTask(task.id, { [updateKey]: finalValue });
+            // F4: show execution-triggered toast when transitioning to IN_PROGRESS
+            if (updateKey === 'status' && valueToSave === 'IN_PROGRESS') {
+                toast({
+                    title: 'Execution triggered',
+                    description: 'The task has been queued for agent execution.',
+                });
+            }
         }
         setEditingField(null);
     };
@@ -435,7 +448,7 @@ export function TaskDetailModal({
                         <div className="flex gap-2">
                             <Input className="flex-1 text-xl font-bold" value={editValue}
                                 onChange={e => setEditValue(e.target.value)} autoFocus />
-                            <Button size="sm" onClick={handleSaveField}>Save</Button>
+                            <Button size="sm" onClick={() => handleSaveField()}>Save</Button>
                             <Button size="sm" variant="outline" onClick={() => setEditingField(null)}>Cancel</Button>
                         </div>
                     ) : (
@@ -459,18 +472,50 @@ export function TaskDetailModal({
                                 <div className="flex-1">
                                     <span className="text-[10px] text-muted-foreground/70 uppercase tracking-wider font-semibold">Status</span>
                                     {editingField === 'status' ? (
-                                        <div className="flex gap-1.5 mt-1">
-                                            <Select value={editValue} onValueChange={setEditValue}>
-                                                <SelectTrigger className="flex-1 h-7 text-xs"><SelectValue /></SelectTrigger>
-                                                <SelectContent>
-                                                    {availableStatuses.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}
-                                                </SelectContent>
-                                            </Select>
-                                            <Button size="sm" className="h-7 px-2 text-xs" onClick={handleSaveField}>OK</Button>
+                                        <div role="listbox" className="mt-1 border border-border rounded-md overflow-hidden text-xs">
+                                            {availableStatuses.map(s => (
+                                                <div
+                                                    key={s}
+                                                    role="option"
+                                                    aria-selected={s === editValue}
+                                                    tabIndex={0}
+                                                    className={`px-2 py-1 cursor-pointer hover:bg-muted/60 ${s === editValue ? 'bg-muted font-semibold' : ''}`}
+                                                    onClick={() => handleSaveField(s)}
+                                                    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') handleSaveField(s); }}
+                                                >
+                                                    {s}
+                                                </div>
+                                            ))}
                                         </div>
+                                    ) : canEditStatus ? (
+                                        <>
+                                            <Badge
+                                                data-testid="status-badge"
+                                                className={`gap-1.5 mt-1 px-2 py-0.5 text-xs font-medium border ${isExecuting ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'}`}
+                                                style={{ background: `${statusColor}15`, color: statusColor, borderColor: `${statusColor}30` }}
+                                                onClick={() => startEditingField('status', task.currentStatus)}
+                                            >
+                                                <span className="size-1.5 rounded-full" style={{ background: statusColor }} />
+                                                {task.currentStatus}
+                                            </Badge>
+                                            {/* F4: execution-triggered pill — shown when task metadata marks it triggered */}
+                                            {task.metadata?.execution_triggered_for_history_id && (
+                                                <div
+                                                    data-testid="execution-triggered-pill"
+                                                    className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded-full bg-blue-500/10 border border-blue-500/20 text-[10px] text-blue-500 font-medium"
+                                                >
+                                                    <Sparkles className="size-2.5" />
+                                                    Execution triggered
+                                                </div>
+                                            )}
+                                        </>
                                     ) : (
-                                        <Badge className={`gap-1.5 mt-1 px-2 py-0.5 text-xs font-medium border ${isExecuting ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'}`} style={{ background: `${statusColor}15`, color: statusColor, borderColor: `${statusColor}30` }}
-                                            onClick={() => startEditingField('status', task.currentStatus)}>
+                                        <Badge
+                                            data-testid="status-readonly"
+                                            aria-disabled="true"
+                                            className="gap-1.5 mt-1 px-2 py-0.5 text-xs font-medium border cursor-default opacity-70"
+                                            style={{ background: `${statusColor}15`, color: statusColor, borderColor: `${statusColor}30` }}
+                                        >
                                             <span className="size-1.5 rounded-full" style={{ background: statusColor }} />
                                             {task.currentStatus}
                                         </Badge>
@@ -486,7 +531,7 @@ export function TaskDetailModal({
                                                     {PRIORITIES.map(p => <SelectItem key={p} value={p}>{p}</SelectItem>)}
                                                 </SelectContent>
                                             </Select>
-                                            <Button size="sm" className="h-7 px-2 text-xs" onClick={handleSaveField}>OK</Button>
+                                            <Button size="sm" className="h-7 px-2 text-xs" onClick={() => handleSaveField()}>OK</Button>
                                         </div>
                                     ) : (
                                         <div className={`cursor-pointer flex items-center gap-1 mt-1 text-sm font-medium ${PRIORITY_COLORS[task.priority || 'MEDIUM'] || 'text-muted-foreground'}`}
@@ -577,7 +622,7 @@ export function TaskDetailModal({
                                     <div className="flex gap-1.5">
                                         <Input type="number" min="0" step="0.5" value={editValue}
                                             onChange={e => setEditValue(e.target.value)} autoFocus className="h-7 text-xs w-20" />
-                                        <Button size="sm" className="h-7 px-2 text-xs" onClick={handleSaveField}>OK</Button>
+                                        <Button size="sm" className="h-7 px-2 text-xs" onClick={() => handleSaveField()}>OK</Button>
                                         <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditingField(null)}>X</Button>
                                     </div>
                                 ) : (
@@ -931,7 +976,7 @@ export function TaskDetailModal({
                                     />
                                     <div className="flex gap-2 justify-end">
                                         <Button size="sm" variant="outline" onClick={() => setEditingField(null)}>Cancel</Button>
-                                        <Button size="sm" onClick={handleSaveField}>Save</Button>
+                                        <Button size="sm" onClick={() => handleSaveField()}>Save</Button>
                                     </div>
                                 </div>
                             ) : (

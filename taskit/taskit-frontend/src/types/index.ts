@@ -2,6 +2,11 @@
 
 export type CommentType = 'status_update' | 'question' | 'reply' | 'proof' | 'summary' | 'reflection' | 'planning';
 
+// ─── Board Role & Visibility ────────────────────────────────
+
+export type BoardRole = 'OWNER' | 'MEMBER' | 'VIEWER';
+export type BoardVisibility = 'PRIVATE' | 'TEAM';
+
 // ─── Dashboard Types ────────────────────────────────────────
 
 export interface ModelInfo {
@@ -21,12 +26,13 @@ export interface Member {
     avatarUrl: string | null;
     color: string;
     email: string;
-    role: 'HUMAN' | 'AGENT' | 'ADMIN';
+    role: 'HUMAN' | 'AGENT' | 'ADMIN' | 'PROJECT_MANAGER';
     taskCount: number;
     totalTimeSpentMs: number;
     availableModels: ModelInfo[];
     cost_tier?: string;
     capabilities?: string[];
+    boardRole?: BoardRole;
 }
 
 export interface CommentFileAttachment {
@@ -132,6 +138,8 @@ export interface Board {
     lists: string[];
     totalActions: number;
     createdAt: string;
+    visibility?: BoardVisibility;
+    currentUserBoardRole?: BoardRole | null;
 }
 
 export interface SpecCostSummary {
@@ -222,7 +230,7 @@ export interface TaskListQuery {
 export interface MemberListQuery {
     q?: string;
     board?: string;
-    role?: Array<'HUMAN' | 'AGENT' | 'ADMIN'>;
+    role?: Array<'HUMAN' | 'AGENT' | 'ADMIN' | 'PROJECT_MANAGER'>;
     joined_from?: string;
     joined_to?: string;
     sort?: string;
