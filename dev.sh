@@ -53,7 +53,7 @@ fi
 
 if [ ! -d "$ROOT_DIR/.venv" ]; then
     log "Creating virtual environment..."
-    python3 -m venv "$ROOT_DIR/.venv"
+    python -m venv "$ROOT_DIR/.venv"
 fi
 # shellcheck disable=SC1091
 source "$ROOT_DIR/.venv/bin/activate"
